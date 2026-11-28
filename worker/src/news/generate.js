@@ -22,8 +22,27 @@ import {
 } from "./util.js";
 
 const MIN_BODY_CHARS = 1000;
+const MIN_BODY_WORDS = 320;
 const MIN_SOURCES = 2;
 const MAX_TITLE_SIMILARITY = 0.72;
+
+/** Dates stay whole ("1/1/2027"); everything else follows Vietnamese number formatting. */
+const NUMBER_TOKEN_RE = /\d{1,2}\/\d{1,2}(?:\/\d{2,4})?|\d+(?:[.,]\d+)*/g;
+
+const DATE_TOKEN_RE = /^\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/;
+
+const PLATITUDES = {
+  "rat quan trong": "rất quan trọng",
+  "dong vai tro quan trong": "đóng vai trò quan trọng",
+  "yeu to quan trong hang dau": "yếu tố quan trọng hàng đầu",
+  "chia khoa": "chìa khóa",
+  "can chu trong": "cần chú trọng",
+  "can phai phu hop": "cần phải phù hợp",
+  "nang cao hieu qua": "nâng cao hiệu quả",
+  "phat trien ben vung": "phát triển bền vững",
+  "cap nhat kien thuc": "cập nhật kiến thức",
+  "khong ngung": "không ngừng",
+};
 
 function buildBodyHtml(sections) {
   return sections
@@ -97,10 +116,69 @@ function numberValue(token) {
   return Number.isFinite(value) ? value : NaN;
 }
 
+function countOccurrences(haystack, needle) {
+  let count = 0;
+  let from = 0;
+  for (;;) {
+    const at = haystack.indexOf(needle, from);
+    if (at === -1) break;
+    count += 1;
+    from = at + needle.length;
+  }
+  return count;
+}
+
+/** Reject filler phrasing that says nothing ("rất quan trọng", "cần chú trọng", …). */
+function platitudeErrors(bodyText, takeaways, dek) {
+  const haystack = normalizeTitle(`${bodyText} ${(takeaways || []).join(" ")} ${dek || ""}`);
+  let total = 0;
+  const found = [];
+  for (const [needle, display] of Object.entries(PLATITUDES)) {
+    const count = countOccurrences(haystack, needle);
+    if (count === 0) continue;
+    total += count;
+    found.push(display);
+  }
+  if (total < 2) return [];
+  return [`câu sáo rỗng: "${found.slice(0, 3).join('", "')}"`];
+}
+
+/** The body must carry at least one concrete figure/date that came from the cited press. */
+function missingConcreteFact(bodyText, candidates, sources) {
+  const sourceLinks = new Set((sources || []).map((s) => s.url).filter(Boolean));
+  const pressText = (candidates || [])
+    .filter((c) => c && (!sourceLinks.size || sourceLinks.has(c.link)))
+    .map((c) => `${c.title || ""} ${c.summary || ""}`)
+    .join(" ");
+  const pressTokens = [...new Set(pressText.match(NUMBER_TOKEN_RE) || [])].filter((token) => {
+    if (DATE_TOKEN_RE.test(token)) return true;
+    if (/^\d{4}$/.test(token) && Number(token) >= 1990 && Number(token) <= 2099) return true;
+    const value = numberValue(token);
+    return Number.isFinite(value) && value > 10;
+  });
+  if (pressTokens.length === 0) return false;
+  const bodyTokens = new Set(bodyText.match(NUMBER_TOKEN_RE) || []);
+  return !pressTokens.some((token) => bodyTokens.has(token));
+}
+
+/** Long sentences repeating the same idea (token-level Jaccard). */
+function hasRepeatedSentences(bodyText) {
+  const sentences = bodyText
+    .split(/(?<=[.!?])\s+/)
+    .map((sentence) => sentence.trim())
+    .filter((sentence) => sentence.split(/\s+/).filter(Boolean).length >= 8);
+  for (let i = 0; i < sentences.length; i += 1) {
+    for (let j = i + 1; j < sentences.length; j += 1) {
+      if (titleSimilarity(sentences[i], sentences[j]) >= 0.5) return true;
+    }
+  }
+  return false;
+}
+
 /** Numbers in the article must be quoted from the press (small counts and years are fine). */
 function pressNumberErrors(draft, candidates, bodyText) {
   const pressTokens = new Set(
-    candidates.map((c) => `${c.title || ""} ${c.summary || ""}`).join(" ").match(/\d+(?:[.,]\d+)*/g) || [],
+    candidates.map((c) => `${c.title || ""} ${c.summary || ""}`).join(" ").match(NUMBER_TOKEN_RE) || [],
   );
   const scanned = [
     draft.title,
@@ -109,7 +187,7 @@ function pressNumberErrors(draft, candidates, bodyText) {
     (draft.takeaways || []).join(" "),
     draft.linkedinText || "",
   ].join(" ");
-  const tokens = new Set(scanned.match(/\d+(?:[.,]\d+)*/g) || []);
+  const tokens = new Set(scanned.match(NUMBER_TOKEN_RE) || []);
   const offending = [];
   for (const token of tokens) {
     const value = numberValue(token);
@@ -122,9 +200,10 @@ function pressNumberErrors(draft, candidates, bodyText) {
   return offending.map((token) => `số liệu "${token}" không có trong tin báo chí`);
 }
 
-export function gateArticle(draft, candidates, sources, existingTitles) {
+export function gateArticle(draft, candidates, sources, existingTitles, topic = null) {
   const errors = [];
   const bodyText = draft.sections.flatMap((s) => s.paragraphs).join("\n\n");
+  const words = bodyText.split(/\s+/).filter(Boolean).length;
 
   if (draft.title.length < 30 || draft.title.length > 110) errors.push("tiêu đề phải dài 30-110 ký tự và cụ thể");
   if (draft.dek.length < 80 || draft.dek.length > 280) errors.push("sapo phải dài 80-280 ký tự");
@@ -133,6 +212,7 @@ export function gateArticle(draft, candidates, sources, existingTitles) {
   }
   if (draft.sections.length < 3 || draft.sections.length > 4) errors.push("cần 3-4 mục H2");
   if (bodyText.length < MIN_BODY_CHARS) errors.push(`thân bài quá ngắn (${bodyText.length} ký tự, cần ≥ ${MIN_BODY_CHARS})`);
+  if (words < MIN_BODY_WORDS) errors.push(`bài quá ngắn (${words} từ, cần ≥ ${MIN_BODY_WORDS})`);
   if (draft.takeaways.length < 3) errors.push("cần ít nhất 3 ý chính");
   if (draft.tags.length < 2) errors.push("cần ít nhất 2 thẻ");
   if (draft.linkedinText.length < 300 || draft.linkedinText.length > 2600) {
@@ -154,6 +234,12 @@ export function gateArticle(draft, candidates, sources, existingTitles) {
 
   errors.push(...pressNumberErrors(draft, candidates, bodyText));
 
+  if (missingConcreteFact(bodyText, candidates, sources)) {
+    errors.push("bài cần nêu ít nhất một con số hoặc mốc thời gian cụ thể từ tin báo chí");
+  }
+
+  errors.push(...platitudeErrors(bodyText, draft.takeaways, draft.dek));
+
   // Model output must not smuggle links or handles into our own pages/posts.
   const linkScan = `${bodyText} ${(draft.takeaways || []).join(" ")} ${draft.linkedinText || ""}`;
   if (/https?:\/\/|www\.|@/i.test(linkScan)) {
@@ -164,7 +250,7 @@ export function gateArticle(draft, candidates, sources, existingTitles) {
     errors.push("không được tự nhận là AI/mô hình ngôn ngữ");
   }
 
-  // No repeated paragraphs.
+  // No repeated paragraphs and no repeated long sentences.
   const paragraphs = draft.sections.flatMap((s) => s.paragraphs);
   let repeated = false;
   for (let i = 0; i < paragraphs.length && !repeated; i += 1) {
@@ -176,6 +262,12 @@ export function gateArticle(draft, candidates, sources, existingTitles) {
     }
   }
   if (repeated) errors.push("các đoạn đang lặp ý; viết lại cho khác nhau");
+  if (hasRepeatedSentences(bodyText)) errors.push("các câu đang lặp ý; viết lại cho khác nhau");
+
+  const titleWords = normalizeTitle(draft.title).split(" ").filter(Boolean).length;
+  if ((topic && titleSimilarity(draft.title, topic.name) >= 0.5) || titleWords < 7) {
+    errors.push("tiêu đề quá chung; hãy nêu diễn biến cụ thể và hệ quả cho người đọc");
+  }
 
   for (const candidate of candidates) {
     if (titleSimilarity(draft.title, candidate.title) >= 0.8) {
@@ -509,7 +601,7 @@ async function generateForTopic(env, { topic, existingTitles, pool }) {
   let sources = [];
   let aiAttempts = [];
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     const tooShort = attempt > 0 && gate?.errors.some((e) => e.includes("quá ngắn"));
     const generated = tooShort
       ? await expandDraft(env, { draft, feedback })
@@ -518,11 +610,14 @@ async function generateForTopic(env, { topic, existingTitles, pool }) {
     model = generated.model;
     aiAttempts = [...(aiAttempts || []), ...(generated.attempts || [])];
     sources = sourceObjects(draft, candidates);
-    gate = gateArticle(draft, candidates, sources, existingTitles);
+    gate = gateArticle(draft, candidates, sources, existingTitles, topic);
     if (gate.ok) break;
     feedback = `- ${gate.errors.join("\n- ")}`;
     if (gate.errors.some((e) => e.includes("quá ngắn"))) {
-      feedback += "\n- Viết lại: mỗi mục 2 đoạn, mỗi đoạn 60-90 từ, tổng 350-500 từ.";
+      feedback += "\n- Viết lại: mỗi mục 2 đoạn, mỗi đoạn 70-100 từ, tổng 380-520 từ.";
+    }
+    if (gate.errors.some((e) => e.includes("câu sáo rỗng") || e.includes("lặp ý") || e.includes("quá chung"))) {
+      feedback += "\n- Viết lại cụ thể: mỗi câu phải có chi tiết từ tin báo chí hoặc một hành động rõ ràng.";
     }
   }
 
