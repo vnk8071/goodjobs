@@ -38,6 +38,8 @@ class ScrapeRequest(BaseModel):
     raw_input: str = ""   # Free-form CV/skills text; used for vector search when set
     estimated_level: str = ""  # "junior" | "middle" | "senior" | "" — AI-inferred from CV
     intent: str = ""      # "job_title" | "cv_or_skills" | "not_job" — AI-classified on frontend
+    typed_keyword: str = ""      # what the user typed before AI rewording (job-title searches only)
+    ai_ok: bool | None = None    # True: AI classified; False: deterministic fallback; None: not classified (chip/agent)
 
 
 class ChatMessage(BaseModel):

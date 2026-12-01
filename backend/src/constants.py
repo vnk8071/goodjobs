@@ -97,7 +97,12 @@ CLOUDFLARE_API_TOKENS = _split_csv(os.getenv("CLOUDFLARE_API_TOKEN", ""))
 
 CLOUDFLARE_ACCOUNT_ID = CLOUDFLARE_ACCOUNT_IDS[0] if CLOUDFLARE_ACCOUNT_IDS else ""
 CLOUDFLARE_API_TOKEN = CLOUDFLARE_API_TOKENS[0] if CLOUDFLARE_API_TOKENS else ""
-CLOUDFLARE_MODEL = "@cf/qwen/qwen3-30b-a3b-fp8"
+# Workers AI text model. Override with CLOUDFLARE_MODEL; CLOUDFLARE_FALLBACK_MODELS (comma list)
+# is tried in order when the primary model errors (404/400/5xx, e.g. a model removed from the catalog).
+CLOUDFLARE_MODEL = os.getenv("CLOUDFLARE_MODEL", "").strip() or "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+CLOUDFLARE_FALLBACK_MODELS = _split_csv(
+    os.getenv("CLOUDFLARE_FALLBACK_MODELS", "@cf/meta/llama-4-scout-17b-16e-instruct")
+)
 
 SYNONYMS: list[set[str]] = [
     {"engineer", "developer", "dev", "programmer", "kỹ sư", "lập trình viên"},

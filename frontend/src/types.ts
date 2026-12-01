@@ -37,6 +37,8 @@ export interface ScrapeRequest {
   keyword: string;
   location?: string;
   raw_input?: string;  // Free-form CV/skills text; used for vector search
+  typed_keyword?: string;  // what the user typed before AI rewording
+  ai_ok?: boolean;         // AI classified (true) vs deterministic fallback (false)
 }
 
 export interface QuerySuggestion {

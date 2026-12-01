@@ -842,6 +842,7 @@
       <div class="table-card">
         <div class="table-card-header">
           <h2>Recent Searches <span class="text-muted" style="font-weight:400;font-size:0.85rem">user searches only</span></h2>
+          <div id="aiStatus" class="text-muted" style="font-size:0.8rem"></div>
         </div>
         <div class="table-wrap">
           <table>
@@ -852,11 +853,12 @@
                 <th>Location</th>
                 <th>IP</th>
                 <th>Intent</th>
+                <th>Results</th>
               </tr>
             </thead>
             <tbody id="analyticsBody">
               <tr>
-                <td colspan="5" class="loading">Click Analytics tab to load…</td>
+                <td colspan="6" class="loading">Click Analytics tab to load…</td>
               </tr>
             </tbody>
           </table>
@@ -1177,6 +1179,31 @@
     let _submissionsLoaded = false;
     let _apiKeysLoaded = false;
 
+    function _hhmm(unixTs) {
+      if (!unixTs) return "";
+      const d = new Date(unixTs * 1000);
+      return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+    }
+
+    function renderAiStatus(ai) {
+      const el = document.getElementById("aiStatus");
+      if (!el) return;
+      if (!ai || ai.configured === false) {
+        el.textContent = "AI: not configured";
+        return;
+      }
+      const model = ai.model || "—";
+      const hasError = !!ai.last_error &&
+        (!ai.last_ok_ts || (ai.last_error_ts ?? 0) > ai.last_ok_ts);
+      if (hasError) {
+        el.textContent = `AI: ✗ ${ai.last_error} · ${_hhmm(ai.last_error_ts)}`.trim();
+      } else if (ai.last_ok_ts) {
+        el.textContent = `AI: ✓ ${model} · last ok ${_hhmm(ai.last_ok_ts)}`;
+      } else {
+        el.textContent = `AI: ✓ ${model}`;
+      }
+    }
+
     async function loadAnalytics() {
       const secret = getSecret();
       if (!secret) return;
@@ -1188,16 +1215,20 @@
           showLogin("Session expired. Please log in again.");
           _analyticsLoaded = true;
           document.getElementById("analyticsBody").innerHTML =
-            `<tr><td colspan="5" class="error-msg">Session expired. Log in again.</td></tr>`;
+            `<tr><td colspan="6" class="error-msg">Session expired. Log in again.</td></tr>`;
           return;
         }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         renderAnalytics(data);
         _analyticsLoaded = true;
+        try {
+          const aiRes = await adminFetch(`${API_BASE}/admin/ai-status`, secret);
+          if (aiRes.ok) renderAiStatus(await aiRes.json());
+        } catch { /* AI status is best-effort */ }
       } catch (e) {
         document.getElementById("analyticsBody").innerHTML =
-          `<tr><td colspan="5" class="error-msg">Failed to load: ${escHtml(e.message)}</td></tr>`;
+          `<tr><td colspan="6" class="error-msg">Failed to load: ${escHtml(e.message)}</td></tr>`;
       } finally {
         if (btn) { btn.disabled = false; btn.textContent = "Refresh"; }
       }
@@ -1323,7 +1354,7 @@
       // Recent searches table
       document.getElementById("analyticsBody").innerHTML =
         (data.recent_searches || []).length === 0
-          ? `<tr><td colspan="5" class="loading text-muted">No searches recorded.</td></tr>`
+          ? `<tr><td colspan="6" class="loading text-muted">No searches recorded.</td></tr>`
           : (data.recent_searches || []).map(s => {
             const time = s.ts ? s.ts.substring(11, 16) : "—";
             const intentBadge = s.intent === "job_title"
@@ -1335,12 +1366,22 @@
                   : s.intent === "warmup_job"
                   ? `<span title="Real visitor, keyword is on the warmup list" style="background:#dbeafe;color:#1d4ed8;border-radius:4px;padding:2px 7px;font-size:0.75rem;font-weight:600">job title · warmup kw</span>`
                   : `<span style="color:var(--muted);font-size:0.75rem">—</span>`;
+            const fallbackBadge = s.ai_ok === false
+              ? `<span style="background:#fef3c7;color:#92400e;border-radius:4px;padding:2px 7px;font-size:0.75rem;font-weight:600">AI fallback</span>`
+              : "";
+            const keywordCell = s.typed
+              ? `<span class="text-muted">${escHtml(s.typed)} → </span><strong>${escHtml(s.keyword || "—")}</strong>`
+              : `<strong>${escHtml(s.keyword || "—")}</strong>`;
+            const resultsCell = s.results === 0
+              ? `<span style="color:#b91c1c;font-weight:600">0</span>`
+              : `${s.results ?? "—"}`;
             return `<tr>
                   <td class="text-muted mono">${escHtml(time)}</td>
-                  <td><strong>${escHtml(s.keyword || "—")}</strong></td>
+                  <td>${keywordCell}</td>
                   <td class="text-muted">${escHtml(s.location || "—")}</td>
                   <td class="mono text-muted">${escHtml(s.ip || "—")}</td>
-                  <td>${intentBadge}</td>
+                  <td>${intentBadge}${fallbackBadge}</td>
+                  <td class="mono">${resultsCell}</td>
                 </tr>`;
           }).join("");
     }

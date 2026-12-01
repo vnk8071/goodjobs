@@ -64,7 +64,7 @@ from src.matching import (
     LEVEL_SYNONYMS,
 )
 from src.models import Job, ScrapeRequest, SubmissionRequest, ChatRequest, JobDetailsRequest
-from src.intent import suggest_query, record_search, classify_and_extract, normalize_city
+from src.intent import suggest_query, record_search, classify_and_extract, normalize_city, ai_status
 from src.chat import answer_job_question, check_chat_rate_limit
 from src.ratelimit import check_rate_limit, ip_active_inc, ip_active_dec
 from src.submissions import (
@@ -836,6 +836,12 @@ async def admin_logout(authorization: str = Header(default="")):
 @app.get("/admin/me", dependencies=[Depends(require_admin)])
 async def admin_me():
     return {"ok": True}
+
+
+@app.get("/admin/ai-status", dependencies=[Depends(require_admin)])
+async def admin_ai_status():
+    """Last Cloudflare Workers AI outcome (model used, error text, counters). No secrets."""
+    return ai_status()
 
 
 @app.get("/cache/overview", dependencies=[Depends(require_admin)])
@@ -1895,6 +1901,58 @@ async def chat(req: ChatRequest, request: Request):
     )
 
 
+def _sse_links(chunk: str, links: set[str]) -> None:
+    """Collect job links from one SSE chunk: `data:` lines holding a job list or {"jobs": [...]}."""
+    for line in chunk.split("\n"):
+        if not line.startswith("data: "):
+            continue
+        try:
+            payload = json.loads(line[6:])
+        except ValueError:
+            continue
+        jobs = payload if isinstance(payload, list) else (
+            payload.get("jobs") if isinstance(payload, dict) else None
+        )
+        if isinstance(jobs, list):
+            for j in jobs:
+                if isinstance(j, dict) and j.get("link"):
+                    links.add(str(j["link"]))
+
+
+async def _counted_stream(gen, on_close):
+    links: set[str] = set()
+    try:
+        async for chunk in gen:
+            _sse_links(chunk, links)
+            yield chunk
+    finally:
+        on_close(len(links))
+
+
+def _log_stream_done(
+    request: Request,
+    keyword: str,
+    location: str,
+    intent: str,
+    typed: str,
+    ai_ok: bool | None,
+    results: int,
+) -> None:
+    """Log the completed user search exactly once, with the unique job count."""
+    try:
+        log_search(
+            request,
+            keyword,
+            location,
+            intent,
+            typed=typed,
+            ai_ok=ai_ok,
+            results=results,
+        )
+    except Exception as e:
+        log_app(f"[scrape-stream] search log error: {e}", "WARNING")
+
+
 @app.post("/scrape-stream")
 async def scrape_stream(req: ScrapeRequest, request: Request):
     """Stream job results via SSE as each scraper finishes.
@@ -1959,7 +2017,11 @@ async def scrape_stream(req: ScrapeRequest, request: Request):
     intent = req.intent or ("cv_or_skills" if req.raw_input else "job_title")
     if is_warmup and intent == "job_title":
         intent = "warmup_job"
-    log_search(request, keyword, req.location, intent)
+    # Log once when the stream finishes (with the result count), not here — see
+    # _counted_stream below. The typed keyword is only for job-title searches so
+    # free-form CV text never ends up in the search log.
+    typed = req.typed_keyword.strip() if intent != "cv_or_skills" else ""
+    ai_ok = req.ai_ok
     # Record this search in IP history for future intent suggestions (fire-and-forget)
     asyncio.ensure_future(record_search(ip, keyword, req.location))
 
@@ -2547,7 +2609,10 @@ async def scrape_stream(req: ScrapeRequest, request: Request):
             ip_active_dec(ip)
 
     return StreamingResponse(
-        event_generator(),
+        _counted_stream(
+            event_generator(),
+            lambda n: _log_stream_done(request, keyword, req.location, intent, typed, ai_ok, n),
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

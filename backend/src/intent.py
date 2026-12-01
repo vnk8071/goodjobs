@@ -8,6 +8,7 @@ IP-based search history (last 5 searches) is stored in Redis and passed as
 context so the AI can infer intent from the user's recent activity.
 """
 
+import asyncio
 import hashlib
 import json
 import re
@@ -44,11 +45,12 @@ def _scrub_pii(text: str) -> str:
 import requests
 
 from .cache import get_redis
-from .matching import _LEVEL_WORDS, canonical_location
+from .matching import _LEVEL_WORDS, canonical_location, prenormalize_keyword
 from .constants import (
     CLOUDFLARE_ACCOUNT_ID,
     CLOUDFLARE_API_BASE,
     CLOUDFLARE_API_TOKEN,
+    CLOUDFLARE_FALLBACK_MODELS,
     CLOUDFLARE_MODEL,
 )
 from .logger import log_app
@@ -65,6 +67,23 @@ _TEMPERATURE = 0.1
 _TOP_P = 0.3
 _TOP_K = 10
 _MAX_TOKENS = 200
+
+# Worst-case latency budget for the whole model chain (the frontend waits 5s for /classify-input).
+_CHAIN_BUDGET_SECS = 8
+# Per-request timeout for a single Workers AI call.
+_REQUEST_TIMEOUT = 10
+# HTTP statuses worth retrying on the next model in the chain (model removed/renamed/overloaded).
+_RETRY_STATUSES = {400, 404, 408, 429, 500, 502, 503, 504}
+
+# Last Cloudflare AI outcome — read by the admin page via ai_status(). Never holds secrets.
+AI_STATUS: dict = {
+    "model": None,
+    "last_ok_ts": None,
+    "last_error": None,
+    "last_error_ts": None,
+    "ok_count": 0,
+    "error_count": 0,
+}
 
 _SYSTEM_PROMPT = """\
 You are a Vietnamese job-search query assistant. Given a raw user query, \
@@ -134,42 +153,121 @@ async def get_search_history(ip: str) -> list[dict]:
         return []
 
 
+def _model_chain() -> list[str]:
+    """Primary model followed by the configured fallbacks, de-duplicated, in order."""
+    chain = [CLOUDFLARE_MODEL] + [m for m in CLOUDFLARE_FALLBACK_MODELS if m != CLOUDFLARE_MODEL]
+    return chain
+
+
+def _record_ai(ok: bool, model: str | None, error: str | None = None) -> None:
+    """Record the outcome of one Cloudflare AI attempt (never stores the token)."""
+    now = int(time.time())
+    AI_STATUS["model"] = model
+    if ok:
+        AI_STATUS["last_ok_ts"] = now
+        AI_STATUS["ok_count"] = int(AI_STATUS.get("ok_count") or 0) + 1
+    else:
+        AI_STATUS["error_count"] = int(AI_STATUS.get("error_count") or 0) + 1
+        AI_STATUS["last_error"] = (error or "")[:300]
+        AI_STATUS["last_error_ts"] = now
+
+
+def ai_status() -> dict:
+    """Snapshot of the last Cloudflare AI outcome (for the admin page). Never contains secrets."""
+    return {**AI_STATUS, "configured": bool(CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN),
+            "models": _model_chain()}
+
+
 def _call_cloudflare_ai_with_system(
     system: str, prompt: str, max_tokens: int = _MAX_TOKENS
 ) -> str | None:
-    """Cloudflare AI call with a given system prompt. Returns the assistant reply or None."""
+    """Cloudflare AI call with a given system prompt. Returns the assistant reply or None.
+
+    Tries CLOUDFLARE_MODEL first, then each CLOUDFLARE_FALLBACK_MODELS entry, so a model that was
+    removed from the Workers AI catalog no longer takes the whole feature down.
+    """
     if not CLOUDFLARE_ACCOUNT_ID or not CLOUDFLARE_API_TOKEN:
+        err = "CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN not set"
+        log_app(f"[intent] Cloudflare AI call failed: {err}", "WARNING")
+        _record_ai(False, None, err)
         return None
-    url = f"{CLOUDFLARE_API_BASE}/{CLOUDFLARE_ACCOUNT_ID}/ai/run/{CLOUDFLARE_MODEL}"
+
     headers = {
         "Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}",
         "Content-Type": "application/json",
     }
-    payload = {
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": prompt},
-        ],
-        "max_tokens": max_tokens,
-        "temperature": _TEMPERATURE,
-        "top_p": _TOP_P,
-        "top_k": _TOP_K,
-        "chat_template_kwargs": {"enable_thinking": False},
-    }
-    try:
-        resp = requests.post(url, headers=headers, json=payload, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
-        result = data.get("result", {})
+    started = time.time()
+    last_err: str | None = None
+
+    for model in _model_chain():
+        remaining = _CHAIN_BUDGET_SECS - (time.time() - started)
+        if remaining < 1:
+            last_err = f"chain budget exhausted ({_CHAIN_BUDGET_SECS}s) before {model}"
+            log_app(f"[intent] Cloudflare AI call failed: {last_err}", "WARNING")
+            _record_ai(False, model, last_err)
+            return None
+
+        url = f"{CLOUDFLARE_API_BASE}/{CLOUDFLARE_ACCOUNT_ID}/ai/run/{model}"
+        payload = {
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            "max_tokens": max_tokens,
+            "temperature": _TEMPERATURE,
+            "top_p": _TOP_P,
+            "top_k": _TOP_K,
+        }
+        # Only Qwen models understand the thinking switch; other models reject unknown kwargs.
+        if "qwen" in model:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+
+        try:
+            resp = requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=min(_REQUEST_TIMEOUT, remaining),
+            )
+        except requests.RequestException as e:
+            last_err = f"{model}: {type(e).__name__}: {e}"
+            log_app(f"[intent] Cloudflare AI call failed: {last_err}", "WARNING")
+            _record_ai(False, model, last_err)
+            continue
+
+        if resp.status_code != 200:
+            last_err = f"{model}: HTTP {resp.status_code} {(resp.text or '')[:200]}"
+            log_app(f"[intent] Cloudflare AI call failed: {last_err}", "WARNING")
+            _record_ai(False, model, last_err)
+            if resp.status_code in (401, 403):
+                # Same credentials for every model — no point trying the rest.
+                return None
+            if resp.status_code in _RETRY_STATUSES:
+                continue
+            return None
+
+        try:
+            data = resp.json()
+        except ValueError as e:
+            last_err = f"{model}: invalid JSON response: {e}"
+            log_app(f"[intent] Cloudflare AI call failed: {last_err}", "WARNING")
+            _record_ai(False, model, last_err)
+            continue
+
+        result = data.get("result", {}) if isinstance(data, dict) else {}
 
         # Cloudflare's response schema can vary by model.
         # Observed formats:
-        # 1) {"result": {"response": "..."}}
+        # 1) {"result": {"response": "..."}} (some models return an already-parsed dict/list)
         # 2) OpenAI-ish: {"result": {"choices": [{"message": {"content": "..."}}]}}
         # Some models (e.g. qwen3*) may emit the actual text in message.reasoning_content
         # with message.content being null, even with enable_thinking=False.
-        direct = (result.get("response") or "").strip()
+        direct = result.get("response")
+        if isinstance(direct, (dict, list)):
+            direct = json.dumps(direct, ensure_ascii=False)
+        direct = (direct or "").strip() if isinstance(direct, str) else ""
         if direct:
+            _record_ai(True, model)
             return direct
 
         choices = result.get("choices") or []
@@ -177,20 +275,40 @@ def _call_cloudflare_ai_with_system(
             msg = (choices[0] or {}).get("message") or {}
             content = (msg.get("content") or "").strip()
             if content:
+                _record_ai(True, model)
                 return content
             reasoning = (msg.get("reasoning_content") or "").strip()
             if reasoning:
+                _record_ai(True, model)
                 return reasoning
 
-        return None
-    except Exception as e:
-        log_app(f"[intent] Cloudflare AI call failed: {e}", "WARNING")
-        return None
+        last_err = f"{model}: empty response"
+        log_app(f"[intent] Cloudflare AI call failed: {last_err}", "WARNING")
+        _record_ai(False, model, last_err)
+        continue
+
+    return None
+
 
 
 def _call_cloudflare_ai(prompt: str) -> str | None:
     """Cloudflare AI call with the default suggest-query system prompt."""
     return _call_cloudflare_ai_with_system(_SYSTEM_PROMPT, prompt)
+
+
+async def _ai_call_async(
+    system: str, prompt: str, max_tokens: int = _MAX_TOKENS
+) -> str | None:
+    """Run the blocking Cloudflare AI call in a worker thread with a hard deadline."""
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_call_cloudflare_ai_with_system, system, prompt, max_tokens),
+            timeout=_CHAIN_BUDGET_SECS + 1,
+        )
+    except asyncio.TimeoutError:
+        _record_ai(False, None, f"async deadline {_CHAIN_BUDGET_SECS + 1}s exceeded")
+        log_app("[intent] Cloudflare AI call timed out (async deadline)", "WARNING")
+        return None
 
 
 def _parse_ai_response(raw: str) -> dict | None:
@@ -234,7 +352,7 @@ You are a Vietnamese job-search assistant. Given user input, do two things:
 Return ONLY a JSON object:
 {
   "input_type": "job_title" | "cv_or_skills" | "not_job",
-  "keyword": "<2-4 word English job title>",
+  "keyword": "<2-5 word English job title, or \"\" for not_job>",
   "alternatives": ["<related job title>", "<related job title>"],
   "estimated_years": <number | null>,
   "estimated_level": "intern" | "fresher" | "junior" | "middle" | "senior" | "lead" | "principal" | "staff" | null,
@@ -245,17 +363,26 @@ Classification rules:
 - "job_title": the entire input is a short role name (≤6 words), in ANY language including Vietnamese, e.g. "AI Engineer", "Data Scientist", "kỹ sư hoá học", "lập trình viên", "nhân viên kinh doanh", "Social content", "Content marketing", "Brand design"
 - "cv_or_skills": anything longer — a resume, skill list, bio, or sentences describing experience
 - "not_job": input is a greeting, random text, question, or anything not related to job search (e.g. "Hi", "hello", "what is the weather?", "tell me a joke"). Set keyword to "" when using this type, but still populate "alternatives" with 3–5 job titles that are most likely what the user is actually looking for based on any topic in their input (e.g. "hello" → common job titles; "I love cooking" → ["Chef", "Food Technologist", "Restaurant Manager"]). IMPORTANT: short noun phrases that could be a role or specialization (e.g. "Social content", "Content marketing", "Brand design", "Video editing") are job titles, NOT "not_job".
+- Salary questions ("lương", "mức lương", "tiền lương", "salary", "how much does a developer earn") and soft skills ("kỹ năng mềm", "soft skills") are "not_job": keyword "", and still give 3–5 job titles as alternatives.
+- Level-only input ("fresher", "intern", "internship", "junior", "senior", "thực tập sinh"): input_type "not_job", keyword "", set estimated_level to that level, and alternatives = 4–5 common job titles WITH that level, e.g. "Fresher Software Engineer", "Fresher Business Analyst", "Fresher Data Analyst", "Fresher Marketing Executive".
+- "kỹ năng X" (skill X): treat X as a skill and return the job title that uses it, e.g. "kỹ năng python" → "Python Developer".
+- Ambiguous Vietnamese phrases (e.g. "thực tập sinh quay"): pick the single most likely job title ("Videographer Intern") and still give 3–5 alternatives.
 
 Vietnamese job title translation (always translate Vietnamese job titles to English for the keyword field):
 - "kỹ sư" → "Engineer", "lập trình viên" → "Developer", "nhân viên" → "Staff/Executive"
 - "trưởng nhóm/phòng" → "Lead/Manager", "giám đốc" → "Director", "thực tập sinh" → "Intern"
 - Translate the full Vietnamese title to a clean English job title, e.g. "kỹ sư hoá học" → "Chemical Engineer", "lập trình viên Python" → "Python Developer"
 
+Spelling:
+- Fix obvious typos in English words before extracting the keyword: "Techinical Support" → "Technical Support", "busines inteligence" → "Business Intelligence Analyst".
+- Never change the meaning of Vietnamese words; only translate them to English as described above.
+
 Abbreviation expansion (Vietnamese tech community shorthand — expand these before extracting keyword):
 - "de" → "Data Engineer", "da" → "Data Analyst", "ds" → "Data Scientist"
 - "be" → "Backend Engineer", "fe" → "Frontend Engineer", "fs" → "Fullstack Engineer"
 - "ba" → "Business Analyst", "pm" → "Product Manager", "po" → "Product Owner"
 - "qa" → "QA Engineer", "qc" → "QC Engineer", "devops" stays as "DevOps Engineer"
+- "go" / "golang" → "Golang Developer", "bi" → "Business Intelligence Analyst", "js" → "JavaScript Developer"
 - Apply expansion even when combined with level words, e.g. "de intern" → "Data Engineer Intern", "senior be" → "Senior Backend Engineer"
 
 Keyword extraction rules:
@@ -281,7 +408,22 @@ Keyword extraction rules:
     - Examples: 0 yrs → "intern", 0.5 yrs → "fresher", 2 yrs → "junior", 3 yrs → "middle", 6 yrs → "senior"
   * For "job_title": if the query contains a level word (junior/senior/middle/lead/intern/fresher), set estimated_level accordingly; otherwise set both fields to null.
   * For "not_job": set both fields to null.
-- Return ONLY the JSON, no markdown, no explanation
+
+Examples (input → input_type / keyword):
+- "python" → job_title / "Python Developer"
+- "php" → job_title / "PHP Developer"
+- "go" → job_title / "Golang Developer"
+- "Embedded" → job_title / "Embedded Engineer"
+- "Business intelligence" → job_title / "Business Intelligence Analyst"
+- "UX designer" → job_title / "UX Designer"
+- "Techinical Support" → job_title / "Technical Support"
+- "kỹ năng python" → job_title / "Python Developer"
+- "thực tập sinh quay" → job_title / "Videographer Intern"
+- "fresher" → not_job / "" (estimated_level "fresher", alternatives with the "Fresher" prefix)
+- "lương" → not_job / ""
+- "kỹ năng mềm" → not_job / ""
+
+Return ONLY the JSON, no markdown, no explanation
 """
 
 
@@ -303,16 +445,20 @@ async def classify_and_extract(raw_input: str) -> dict:
 
     Returns:
       {
-        "input_type": "job_title" | "cv_or_skills",
+        "input_type": "job_title" | "cv_or_skills" | "not_job",
         "keyword": str,   # clean job title to search
+        "alternatives": list[str],
         "reasoning": str,
         "is_job_title": bool,
+        "estimated_level": str | None,
+        "estimated_years": float | None,
+        "ai_ok": bool,    # False when the AI reply was missing/unparseable
       }
     """
     prompt = f'User input:\n"""\n{_scrub_pii(raw_input[:3000])}\n"""'
-    raw_reply = _call_cloudflare_ai_with_system(
-        _CLASSIFY_SYSTEM_PROMPT, prompt, max_tokens=220
-    )
+    # Deterministic cleanup first: it is the only thing that works when AI is down.
+    pre = prenormalize_keyword(raw_input)
+    raw_reply = await _ai_call_async(_CLASSIFY_SYSTEM_PROMPT, prompt, max_tokens=220)
 
     first_line_raw = _extract_job_title_fallback(raw_input)
     first_line = first_line_raw.strip()
@@ -323,11 +469,65 @@ async def classify_and_extract(raw_input: str) -> dict:
         "alternatives": [],
         "reasoning": "AI unavailable",
         "is_job_title": is_short,
+        "estimated_level": None,
+        "estimated_years": None,
+        "ai_ok": False,
     }
+
+    if pre["kind"] == "title":
+        fallback = {
+            "input_type": "job_title",
+            "keyword": pre["keyword"],
+            "alternatives": [],
+            "reasoning": "AI unavailable",
+            "is_job_title": True,
+            "estimated_level": None,
+            "estimated_years": None,
+            "ai_ok": False,
+        }
+    elif pre["kind"] == "not_job":
+        fallback = {
+            "input_type": "not_job",
+            "keyword": "",
+            "alternatives": [
+                "Business Analyst",
+                "Marketing Executive",
+                "Software Engineer",
+                "Data Analyst",
+                "Sales Executive",
+            ],
+            "reasoning": "AI unavailable",
+            "is_job_title": False,
+            "estimated_level": None,
+            "estimated_years": None,
+            "ai_ok": False,
+        }
+    elif pre["kind"] == "level_only":
+        level = pre["level"]
+        level_word = level.capitalize() if level else ""
+        fallback = {
+            "input_type": "not_job",
+            "keyword": "",
+            "alternatives": [
+                f"{level_word} {t}".strip()
+                for t in (
+                    "Software Engineer",
+                    "Business Analyst",
+                    "Data Analyst",
+                    "Marketing Executive",
+                )
+            ],
+            "reasoning": "AI unavailable",
+            "is_job_title": False,
+            "estimated_level": level,
+            "estimated_years": None,
+            "ai_ok": False,
+        }
 
     if not raw_reply:
         log_app(
-            f"[intent] classify FALLBACK (no AI reply) input={raw_input[:60]!r} keyword={first_line!r}",
+            f"[intent] classify FALLBACK (no AI reply) input={raw_input[:60]!r}"
+            f" pre={pre['kind']!r} keyword={fallback['keyword']!r}",
             "WARNING",
         )
         return fallback
@@ -339,16 +539,27 @@ async def classify_and_extract(raw_input: str) -> dict:
         )
         return fallback
 
-    keyword = (parsed.get("keyword") or first_line).strip()
+    input_type = parsed.get("input_type", "job_title")
+    if input_type not in ("job_title", "cv_or_skills", "not_job"):
+        input_type = "job_title"
+    is_job_title = input_type == "job_title"
+
+    keyword = (parsed.get("keyword") or "").strip()
+    if input_type == "not_job":
+        keyword = ""
+    elif not keyword:
+        # AI said job_title/cv but gave no keyword: use the deterministic rewrite.
+        if is_job_title and pre["kind"] == "title":
+            keyword = pre["keyword"]
+        else:
+            keyword = first_line
     # Reject if AI returned a section header (e.g. "EDUCATION")
-    if keyword.lower() in _CV_SECTION_HEADERS:
+    if keyword and keyword.lower() in _CV_SECTION_HEADERS:
         log_app(
             f"[intent] AI returned section header as keyword, using fallback: {keyword!r}",
             "WARNING",
         )
         keyword = first_line
-    input_type = parsed.get("input_type", "job_title")
-    is_job_title = input_type == "job_title"
 
     # Optional related titles
     alternatives_raw = parsed.get("alternatives")
@@ -387,7 +598,7 @@ async def classify_and_extract(raw_input: str) -> dict:
 
     log_app(
         f"[intent] classify input={raw_input[:60]!r} type={input_type!r} keyword={keyword!r}"
-        f" level={estimated_level!r} years={estimated_years}"
+        f" level={estimated_level!r} years={estimated_years} ai_ok=True"
     )
     return {
         "input_type": input_type,
@@ -397,6 +608,7 @@ async def classify_and_extract(raw_input: str) -> dict:
         "is_job_title": is_job_title,
         "estimated_level": estimated_level,
         "estimated_years": estimated_years,
+        "ai_ok": True,
     }
 
 
@@ -495,7 +707,7 @@ async def suggest_query(
         f"Available cached_keywords (pick the best one or null): [{cached_kw_text}]"
     )
 
-    raw_reply = _call_cloudflare_ai(prompt)
+    raw_reply = await _ai_call_async(_SYSTEM_PROMPT, prompt)
 
     fallback = {
         "corrected": raw_keyword,

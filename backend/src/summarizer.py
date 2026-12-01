@@ -199,6 +199,11 @@ class SummarizerService:
             raise ValueError("Cloudflare credentials not configured")
 
         system_prompt = self._SYSTEM_PROMPT.format(max_len=self.max_length)
+        # Only Qwen models understand the thinking switch; other models reject unknown kwargs.
+        extra_kwargs = (
+            {"chat_template_kwargs": {"enable_thinking": False}}
+            if "qwen" in CLOUDFLARE_MODEL else {}
+        )
         requests_payload = []
         for idx, desc in enumerate(descriptions):
             requests_payload.append({
@@ -211,7 +216,7 @@ class SummarizerService:
                 "temperature": self._TEMPERATURE,
                 "top_p": self._TOP_P,
                 "top_k": self._TOP_K,
-                "chat_template_kwargs": {"enable_thinking": False},
+                **extra_kwargs,
             })
 
         log_app(f"[summarizer] batch API request: {len(requests_payload)} requests")
@@ -248,7 +253,9 @@ class SummarizerService:
                 if idx < len(creds) - 1 and self._is_quota_error(response):
                     log_app(f"[summarizer] quota-limited, trying next CF account ({response.status_code})", "WARN")
                     continue
-                last_err = RuntimeError(f"Batch API error: {response.status_code} {response.text}")
+                last_err = RuntimeError(
+                    f"Batch API error: {response.status_code} {(response.text or '')[:300]}"
+                )
 
             # Non-quota errors should stop immediately.
             break

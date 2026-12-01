@@ -1,3 +1,4 @@
+import difflib
 import re
 import unicodedata
 from datetime import datetime, timezone
@@ -42,9 +43,27 @@ _CITY_CANONICAL_ALIASES: dict[str, str] = {
     "sai gon": "Ho Chi Minh City",
     "saigon": "Ho Chi Minh City",
     "da nang": "Da Nang",
+    "da nang city": "Da Nang",
     "danang": "Da Nang",
+    # Provinces that show up in real searches but are not warmup locations.
+    "binh duong": "Binh Duong",
+    "dong nai": "Dong Nai",
+    "hai phong": "Hai Phong",
+    "can tho": "Can Tho",
+    "bac ninh": "Bac Ninh",
     "remote": "Remote",
 }
+
+
+def _fold(value: str) -> str:
+    """Lowercase a string and strip Vietnamese diacritics, keeping punctuation.
+
+    "Hồ Chí Minh" → "ho chi minh", ".NET" → ".net", "C#" → "c#".
+    Punctuation matters for tech keywords, so unlike _fold_location nothing is removed.
+    """
+    text = unicodedata.normalize("NFD", value or "")
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
+    return text.replace("đ", "d").replace("Đ", "D").lower()
 
 
 def _fold_location(value: str) -> str:
@@ -52,10 +71,7 @@ def _fold_location(value: str) -> str:
 
     "Hồ Chí Minh" → "ho chi minh", "Hà Nội" → "ha noi", "TP. HCM" → "tp hcm".
     """
-    text = unicodedata.normalize("NFD", value or "")
-    text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
-    text = text.replace("đ", "d").replace("Đ", "D").lower()
-    text = re.sub(r"[.,]", " ", text)
+    text = re.sub(r"[.,]", " ", _fold(value))
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -112,7 +128,10 @@ _JOB_VOCABULARY = {
     "scientist", "researcher", "designer", "product", "business", "data",
     "machine", "learning", "artificial", "intelligence", "ai", "ml",
     # Additional common words
-    "tech", "technical", "head",
+    "tech", "technical", "head", "software",
+    # Support / mobile / ops vocabulary seen in real searches
+    "support", "embedded", "tester", "golang", "flutter", "android", "ios",
+    "helpdesk", "administrator", "network", "system", "systems",
 }
 
 
@@ -201,6 +220,190 @@ def _word_similarity(a: str, b: str) -> float:
     set_a = set(a)
     set_b = set(b)
     return len(set_a & set_b) / len(set_a | set_b)
+
+
+# ── Deterministic keyword pre-normalisation (no AI) ───────────────────────────
+#
+# Cloudflare AI is best-effort: when it is down (or the configured model is gone)
+# every search used to run with the raw input ("php", "kỹ năng python", "fresher").
+# prenormalize_keyword() fixes the common cases in pure Python so classification
+# still returns a usable job title without the network.
+
+# Folded phrases that are questions about pay or soft skills, not roles.
+_NOT_JOB_PHRASES = {
+    "luong",
+    "muc luong",
+    "tien luong",
+    "salary",
+    "ky nang mem",
+    "soft skills",
+    "soft skill",
+}
+
+# Levels we are willing to echo back as a search level.
+_LEVEL_ONLY_VALUES = {"fresher", "junior", "senior", "lead", "principal", "staff"}
+
+# Single technology/tool/abbreviation → standard English job title (folded keys).
+_SINGLE_TOKEN_ROLES: dict[str, str] = {
+    "python": "Python Developer",
+    "php": "PHP Developer",
+    "java": "Java Developer",
+    "go": "Golang Developer",
+    "golang": "Golang Developer",
+    "javascript": "JavaScript Developer",
+    "js": "JavaScript Developer",
+    "typescript": "TypeScript Developer",
+    "node": "Node.js Developer",
+    "nodejs": "Node.js Developer",
+    "react": "React Developer",
+    "reactjs": "React Developer",
+    "vue": "Vue.js Developer",
+    "angular": "Angular Developer",
+    ".net": ".NET Developer",
+    "dotnet": ".NET Developer",
+    "c#": ".NET Developer",
+    "ruby": "Ruby Developer",
+    "rust": "Rust Developer",
+    "flutter": "Flutter Developer",
+    "android": "Android Developer",
+    "ios": "iOS Developer",
+    "embedded": "Embedded Engineer",
+    "devops": "DevOps Engineer",
+    "tester": "QA Engineer",
+    "frontend": "Frontend Engineer",
+    "front-end": "Frontend Engineer",
+    "backend": "Backend Engineer",
+    "back-end": "Backend Engineer",
+    "fullstack": "Fullstack Engineer",
+    "full-stack": "Fullstack Engineer",
+    "bi": "Business Intelligence Analyst",
+    "sql": "SQL Developer",
+}
+
+# Two-word specialisations (folded keys).
+_TWO_TOKEN_ROLES: dict[str, str] = {
+    "business intelligence": "Business Intelligence Analyst",
+    "machine learning": "Machine Learning Engineer",
+    "data science": "Data Scientist",
+    "technical support": "Technical Support",
+}
+
+
+def _strip_skill_prefix(words: list[str]) -> list[str]:
+    """Drop a leading "kỹ năng" / "skill" / "skills" ("kỹ năng python" → ["python"])."""
+    folded = [_fold(w) for w in words]
+    if len(folded) >= 2 and folded[0] == "ky" and folded[1] == "nang":
+        return words[2:]
+    if folded and folded[0] in ("skill", "skills"):
+        return words[1:]
+    return words
+
+
+def _title_word(word: str) -> str:
+    """Title-case a word, keeping all-caps acronyms ("PHP", "AWS") intact."""
+    if not word:
+        return word
+    if len(word) > 1 and word.isupper():
+        return word
+    return word[0].upper() + word[1:]
+
+
+def _strict_typo_fix(word: str) -> str:
+    """Correct only near-certain single-word typos; never rewrite a real title.
+
+    _correct_typo_word (Jaccard > 0.65) is too loose for user-visible keywords: it
+    turned "Accountant" into "Accounting" and "Producer" into "Product". Here a
+    candidate must be the same first letter, at most one character longer/shorter,
+    and >= 0.9 similar, which accepts "Techinical" → "Technical" (0.947) and
+    rejects "accountant"/"accounting" (0.80) or "producer"/"product" (0.86).
+    """
+    if len(word) < 5 or not word.isascii() or not word.isalpha():
+        return word
+    lowered = word.lower()
+    if lowered in _JOB_VOCABULARY:
+        return lowered
+
+    best: str | None = None
+    best_ratio = 0.0
+    for candidate in _JOB_VOCABULARY:
+        if not candidate or candidate[0] != lowered[0]:
+            continue
+        if abs(len(candidate) - len(lowered)) > 1:
+            continue
+        ratio = difflib.SequenceMatcher(None, lowered, candidate).ratio()
+        if ratio >= 0.9 and ratio > best_ratio:
+            best = candidate
+            best_ratio = ratio
+    return best or word
+
+
+def prenormalize_keyword(raw: str) -> dict:
+    """Deterministic (no AI) cleanup of a short search keyword.
+
+    Returns {"keyword": str, "kind": "title" | "level_only" | "not_job" | "unchanged", "level": str | None}
+      - title:      keyword was rewritten to a clean English job title
+      - level_only: input is only a seniority word ("fresher", "intern", "thực tập sinh") -> keyword "" ; level set
+      - not_job:    input is a salary / soft-skill phrase, not a role ("lương", "mức lương", "salary", "kỹ năng mềm")
+      - unchanged:  nothing to do (keyword is the trimmed input)
+    """
+    original = raw or ""
+    text = re.sub(r"\s+", " ", original).strip()
+    unchanged = {"keyword": text, "kind": "unchanged", "level": None}
+
+    # Only short, single-line queries are worth rewriting; a CV must reach the AI.
+    if not text or "\n" in original or "\r" in original or len(text.split()) > 6:
+        return unchanged
+
+    words = text.split()
+    folded = _fold(text)
+
+    if folded in _NOT_JOB_PHRASES:
+        return {"keyword": "", "kind": "not_job", "level": None}
+
+    # Level-only input: "fresher", "Senior", "thực tập sinh", "internship".
+    folded_words = folded.split()
+    if folded in ("thuc tap sinh", "thuc tap") or all(w in _LEVEL_WORDS for w in folded_words):
+        if folded.startswith("thuc tap") or any(w in ("intern", "internship") for w in folded_words):
+            level = "intern"
+        else:
+            level = folded if folded in _LEVEL_ONLY_VALUES else None
+        return {"keyword": "", "kind": "level_only", "level": level}
+
+    rest = _strip_skill_prefix(words)
+    if not rest:
+        return unchanged
+
+    # Typo-fix only long, pure-ASCII words: _strict_typo_fix never touches short
+    # words ("go", "bi", "js") and must never rewrite Vietnamese words.
+    corrected: list[str] = []
+    changed = False
+    for word in rest:
+        fixed = word
+        if len(word) >= 5 and word.isascii() and word.isalpha():
+            candidate = _strict_typo_fix(word)
+            if candidate and candidate.lower() != word.lower():
+                fixed = candidate
+                changed = True
+        corrected.append(fixed)
+
+    folded_rest = _fold(" ".join(corrected))
+
+    if len(corrected) == 1:
+        title = _SINGLE_TOKEN_ROLES.get(folded_rest)
+        if title:
+            return {"keyword": title, "kind": "title", "level": None}
+    elif len(corrected) == 2:
+        title = _TWO_TOKEN_ROLES.get(folded_rest)
+        if title:
+            return {"keyword": title, "kind": "title", "level": None}
+
+    if changed:
+        out = [
+            _title_word(w) if (w.isascii() and w.isalpha()) else w for w in corrected
+        ]
+        return {"keyword": " ".join(out), "kind": "title", "level": None}
+
+    return unchanged
 
 
 def _expand(text: str) -> set[str]:

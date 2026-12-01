@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timezone, timedelta
 from logging.handlers import RotatingFileHandler
@@ -62,7 +63,29 @@ def log_search_warmup(keyword: str, location: str) -> None:
     _search_logger.info(json.dumps(entry, ensure_ascii=False))
 
 
-def log_search(request: Request, keyword: str, location: str, intent: str = "") -> None:
+# PII scrub for the `typed` field only (local to logger.py to avoid a circular
+# import with intent._scrub_pii). Replaces emails and 9+ digit runs (phones/IDs).
+_TYPED_PII_RE = [
+    (re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}"), "[EMAIL]"),
+    (re.compile(r"\d{9,}"), "[NUM]"),
+]
+
+
+def _scrub_typed(value: str) -> str:
+    for pattern, repl in _TYPED_PII_RE:
+        value = pattern.sub(repl, value)
+    return value
+
+
+def log_search(
+    request: Request,
+    keyword: str,
+    location: str,
+    intent: str = "",
+    typed: str = "",
+    ai_ok: bool | None = None,
+    results: int | None = None,
+) -> None:
     ip = (
         request.headers.get("CF-Connecting-IP")
         or request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
@@ -76,5 +99,20 @@ def log_search(request: Request, keyword: str, location: str, intent: str = "") 
     }
     if intent:
         entry["intent"] = intent
+    # Only log the typed keyword when it is a short single-line query; a whole CV
+    # (multi-line or > 80 chars) must never end up in search.log.
+    typed_clean = typed.strip()
+    if (
+        typed_clean
+        and "\n" not in typed
+        and "\r" not in typed
+        and len(typed_clean) <= 80
+        and typed_clean.lower() != keyword.strip().lower()
+    ):
+        entry["typed"] = _scrub_typed(typed_clean)
+    if ai_ok is not None:
+        entry["ai_ok"] = ai_ok
+    if results is not None:
+        entry["results"] = int(results)
     log_app(f"search: ip={ip} keyword={keyword!r} location={location!r} intent={intent!r}")
     _search_logger.info(json.dumps(entry, ensure_ascii=False))

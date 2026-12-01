@@ -172,6 +172,9 @@ def summarize(entries: list[dict], now: datetime, expected_pairs: int, days: int
             "keyword": e.get("keyword", ""),
             "location": e.get("location", ""),
             "intent": e.get("intent", ""),
+            "typed": e.get("typed", ""),
+            "ai_ok": e.get("ai_ok"),
+            "results": e.get("results"),
         }
         for _, e in sorted(user_list, key=lambda x: x[0], reverse=True)[:100]
     ]

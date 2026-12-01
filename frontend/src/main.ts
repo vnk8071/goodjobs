@@ -618,7 +618,7 @@ let _pendingSharedJobLink: string | null = null;
  *  triggered both from the button click and from accepting an AI suggestion.
  *  `rawInput` — original free-form CV/skills text; used for vector search when set.
  *  `estimatedLevel` — AI-inferred experience level from CV ("junior"|"middle"|"senior"). */
-async function runSearch(keyword: string, location: string | undefined, sharedJobLink: string | null, rawInput = "", replaceInput = false, estimatedLevel = "", intent = ""): Promise<void> {
+async function runSearch(keyword: string, location: string | undefined, sharedJobLink: string | null, rawInput = "", replaceInput = false, estimatedLevel = "", intent = "", meta: { typedKeyword?: string; aiOk?: boolean } = {}): Promise<void> {
   const fromCvOrSkills = rawInput.length > 0;
   abortController?.abort();
   abortController = new AbortController();
@@ -679,7 +679,7 @@ async function runSearch(keyword: string, location: string | undefined, sharedJo
   let completed = false;
   try {
     await scrapeJobsStream(
-      { keyword, location, ...(rawInput ? { raw_input: rawInput.slice(0, 2000) } : {}), ...(estimatedLevel ? { estimated_level: estimatedLevel } : {}), ...(intent ? { intent } : {}) },
+      { keyword, location, ...(rawInput ? { raw_input: rawInput.slice(0, 2000) } : {}), ...(estimatedLevel ? { estimated_level: estimatedLevel } : {}), ...(intent ? { intent } : {}), typed_keyword: meta.typedKeyword ?? "", ...(meta.aiOk !== undefined ? { ai_ok: meta.aiOk } : {}) },
       (batch) => {
         if (location) {
           for (const j of batch) {
@@ -849,7 +849,17 @@ fetchBtn.addEventListener("click", async () => {
   // If classify failed (null = timeout or network error), skip AI checks and search directly.
   if (classified === null) {
     hideIntentBox();
-    void runSearch(rawInput.trim().slice(0, 60), location, sharedJobLink);
+    const canLogTyped = !rawInput.includes("\n") && rawInput.length <= 80;
+    void runSearch(
+      rawInput.trim().slice(0, 60),
+      location,
+      sharedJobLink,
+      "",
+      false,
+      "",
+      "",
+      { ...(canLogTyped ? { typedKeyword: rawInput } : {}), aiOk: false },
+    );
     return;
   }
 
@@ -860,7 +870,7 @@ fetchBtn.addEventListener("click", async () => {
       : ["AI Engineer", "Business Analyst", "Marketing Executive", "Data Analyst", "Software Engineer"];
     setIntentAlternatives(suggestions, (picked) => {
       fetchBtn.disabled = true;
-      void runSearch(picked, location, sharedJobLink, "", true);
+      void runSearch(picked, location, sharedJobLink, "", true, "", "", { typedKeyword: rawInput, aiOk: classified.ai_ok });
     });
     return;
   }
@@ -877,14 +887,14 @@ showIntentBox(extractedKeyword, inputType, reasoning);
       // Clicking an alternative switches to a job-title search.
       // Disable immediately to prevent double-submits before runSearch starts.
       fetchBtn.disabled = true;
-      void runSearch(picked, location, sharedJobLink, "", true);
+      void runSearch(picked, location, sharedJobLink, "", true, "", "", { aiOk: classified.ai_ok });
     });
   }
 
   // For CV/skills: pass raw input so vector search uses the full text.
   const rawForVector = isJobTitle ? "" : rawInput;
   const levelHint = classified.estimated_level ?? "";
-  void runSearch(extractedKeyword, location, sharedJobLink, rawForVector, false, levelHint, inputType);
+  void runSearch(extractedKeyword, location, sharedJobLink, rawForVector, false, levelHint, inputType, { typedKeyword: rawInput, aiOk: classified.ai_ok });
 
 });
 
